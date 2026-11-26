@@ -1,4 +1,4 @@
-﻿using Azure;
+using Azure;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -347,6 +347,7 @@ namespace Project.Api.Controllers
          * Route - POST api/CourseManagement/create-enrollment
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 11)
          ***************************************/
+        [AllowAnonymous]
         [HttpPost]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
