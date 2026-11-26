@@ -97,6 +97,10 @@ namespace Project.Api.Controllers
                     }
                     else
                     {
+                        if (jsonObj["enrollmentid"] != null)
+                        {
+                            return _responseService.Success(JsonConvert.SerializeObject(jsonObj));
+                        }
                         JToken resToken = jsonObj["Response"];
                         if (resToken != null)
                         {
@@ -145,6 +149,7 @@ namespace Project.Api.Controllers
          * Route - PUT api/CourseManagement/update-course
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 2)
          ***************************************/
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -168,6 +173,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 3)
          ***************************************/
         [HttpDelete]
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -255,6 +261,7 @@ namespace Project.Api.Controllers
          * Route - PUT api/CourseManagement/update-course-batch
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 7)
          ***************************************/
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -282,6 +289,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 8)
          ***************************************/
         [HttpDelete]
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -359,23 +367,38 @@ namespace Project.Api.Controllers
                 return _responseService.Error("Invalid request model.");
             }
 
-            var personObj = dto.Person ?? (object)new
+            var rawGender = (dto.Person?.Gender ?? dto.Gender ?? "M").Trim().ToUpperInvariant();
+            var genderChar = rawGender.StartsWith("F") ? "F" : (rawGender.StartsWith("O") ? "O" : "M");
+
+            decimal? parsedWeight = null;
+            var rawWeight = dto.Person?.Weight ?? dto.Weight;
+            if (!string.IsNullOrWhiteSpace(rawWeight) && decimal.TryParse(rawWeight.Trim(), out decimal wVal))
             {
-                dto.FullName,
-                dto.PhoneNumber,
-                dto.Email,
-                dto.Gender,
-                dto.DateOfBirth,
-                dto.FatherMotherName,
-                dto.Address,
-                dto.Profession,
-                dto.MotherTongue,
-                dto.Height,
-                dto.Weight,
-                dto.BloodGroup,
-                dto.FoodHabit,
-                dto.PhysicalProblem
+                parsedWeight = wVal;
+            }
+
+            var personObj = new
+            {
+                FullName = dto.Person?.FullName ?? dto.FullName,
+                PhoneNumber = dto.Person?.PhoneNumber ?? dto.PhoneNumber,
+                Email = dto.Person?.Email ?? dto.Email,
+                Gender = genderChar,
+                DateOfBirth = dto.Person?.DateOfBirth ?? dto.DateOfBirth,
+                FatherMotherName = dto.Person?.FatherMotherName ?? dto.FatherMotherName,
+                Address = dto.Person?.Address ?? dto.Address,
+                Profession = dto.Person?.Profession ?? dto.Profession,
+                MotherTongue = dto.Person?.MotherTongue ?? dto.MotherTongue,
+                Height = dto.Person?.Height ?? dto.Height,
+                Weight = parsedWeight,
+                BloodGroup = dto.Person?.BloodGroup ?? dto.BloodGroup,
+                FoodHabit = dto.Person?.FoodHabit ?? dto.FoodHabit,
+                PhysicalProblem = dto.Person?.PhysicalProblem ?? dto.PhysicalProblem
             };
+
+            var paymentAmt = dto.InitialPaymentAmount ?? 0;
+            var enrollStatus = !string.IsNullOrWhiteSpace(dto.Status)
+                ? dto.Status
+                : (paymentAmt > 0 ? "CONFIRMED" : "REGISTERED");
 
             var enrollmentObj = new
             {
@@ -383,14 +406,14 @@ namespace Project.Api.Controllers
                 dto.RegistrationNumber,
                 dto.ReferencePerson,
                 dto.FormSubmitted,
-                dto.Status,
+                Status = enrollStatus,
                 dto.Remarks
             };
 
             var paymentObj = new
             {
                 PaymentDate = dto.PaymentDate ?? DateTime.Now,
-                Amount = dto.InitialPaymentAmount ?? 0,
+                Amount = paymentAmt,
                 dto.PaymentMode,
                 dto.PaymentReceiver,
                 dto.TransactionReference,
@@ -413,6 +436,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 12)
          ***************************************/
 
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -650,6 +674,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 31)
          ***************************************/
 
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -837,6 +862,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 21)
          ***************************************/
 
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -860,6 +886,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 21)
          ***************************************/
 
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -891,6 +918,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 22)
          ***************************************/
         [HttpDelete]
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -968,6 +996,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 25)
          ***************************************/
 
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
@@ -991,6 +1020,7 @@ namespace Project.Api.Controllers
          * Procedure - Sp_Circle_CourseManagement (@OPERATION_ID = 26)
          ***************************************/
         [HttpDelete]
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [HttpPost]
