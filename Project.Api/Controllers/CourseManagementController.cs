@@ -12,9 +12,12 @@ using Project.Domain.Dto.CourseManagement;
 using Project.Domain.Model;
 using Project.Domain.Utility;
 using Project.Infastructure.Data;
+using Project.Infastructure.Service;
+using Microsoft.EntityFrameworkCore;
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Linq;
 using System.Net;
 using System.Threading.Tasks;
 
@@ -30,6 +33,7 @@ namespace Project.Api.Controllers
         private readonly IApiResponseService _responseService;
         private readonly IWebHostEnvironment _webHostEnvironment;
         private readonly ApplicationDbContext _db;
+        private readonly EmailService _emailService;
 
         public CourseManagementController(
             IUnitOfWork unitofWork,
@@ -37,7 +41,8 @@ namespace Project.Api.Controllers
             IConfiguration configuration,
             IApiResponseService responseService,
             IWebHostEnvironment webHostEnvironment,
-            ApplicationDbContext db
+            ApplicationDbContext db,
+            EmailService emailService
         )
         {
             _unitofWork = unitofWork;
@@ -45,6 +50,7 @@ namespace Project.Api.Controllers
             _responseService = responseService;
             _webHostEnvironment = webHostEnvironment;
             _db = db;
+            _emailService = emailService;
         }
 
         #region :: Helper Execution Method ::
@@ -427,7 +433,373 @@ namespace Project.Api.Controllers
                 Payment = paymentObj
             };
 
-            return await ExecuteSpAsync(11, jsonPayload);
+            var spResult = await ExecuteSpAsync(11, jsonPayload);
+
+            // Trigger Confirmation Email from API via EmailService if email is provided
+            string? candidateEmail = (dto.Person?.Email ?? dto.Email)?.Trim();
+            if (!string.IsNullOrWhiteSpace(candidateEmail))
+            {
+                try
+                {
+                    long createdEnrollmentId = 0;
+                    if (spResult?.Result is ObjectResult objRes && objRes.Value is ApiResponse apiResp && apiResp.Success && apiResp.Response != null)
+                    {
+                        var respStr = apiResp.Response.ToString() ?? "";
+                        if (respStr.TrimStart().StartsWith("{"))
+                        {
+                            var jObj = JObject.Parse(respStr);
+                            createdEnrollmentId = (long?)(jObj["enrollmentid"] ?? jObj["EnrollmentId"]) ?? 0;
+                        }
+                    }
+
+                    if (createdEnrollmentId > 0)
+                    {
+                        string regNumber = !string.IsNullOrWhiteSpace(dto.RegistrationNumber)
+                            ? dto.RegistrationNumber
+                            : $"REG-#{createdEnrollmentId}";
+
+                        string courseName = "Training Course";
+                        int courseYear = DateTime.Now.Year;
+                        decimal totalCourseFee = 4000m;
+                        DateTime startDate = new DateTime(DateTime.Now.Year, 12, 28);
+                        DateTime endDate = new DateTime(DateTime.Now.Year, 12, 31);
+
+                        var batch = await _db.CourseBatch.AsNoTracking().FirstOrDefaultAsync(b => b.CourseBatchId == dto.CourseBatchId);
+                        if (batch != null)
+                        {
+                            courseYear = batch.CourseYear ?? DateTime.Now.Year;
+                            totalCourseFee = batch.TotalCourseFee;
+                            if (batch.CourseStartDate.HasValue && batch.CourseStartDate.Value.Year == courseYear)
+                            {
+                                startDate = batch.CourseStartDate.Value;
+                            }
+                            if (batch.CourseEndDate.HasValue && batch.CourseEndDate.Value.Year >= courseYear)
+                            {
+                                endDate = batch.CourseEndDate.Value;
+                            }
+
+                            var course = await _db.Course.AsNoTracking().FirstOrDefaultAsync(c => c.CourseId == batch.CourseId);
+                            if (course != null && !string.IsNullOrWhiteSpace(course.CourseName))
+                            {
+                                courseName = course.CourseId == 5 ||
+                                             course.CourseName.Contains("OFFICIAL", StringComparison.OrdinalIgnoreCase) ||
+                                             course.CourseName.Contains("OFFICAL", StringComparison.OrdinalIgnoreCase)
+                                    ? "Official"
+                                    : course.CourseName;
+                            }
+                        }
+
+                        // Resolve journey dates from active ActivityDetails form if not explicitly passed
+                        if (string.IsNullOrWhiteSpace(dto.ReportingDateText) || string.IsNullOrWhiteSpace(dto.ReturnDateText))
+                        {
+                            try
+                            {
+                                var formAct = await _db.ActivitieDetails.AsNoTracking()
+                                    .Where(a => a.IsActive == true && a.IsDeleted != true && a.StartDate != null)
+                                    .OrderByDescending(a => a.ActivitieDetailsId)
+                                    .FirstOrDefaultAsync();
+                                if (formAct != null)
+                                {
+                                    if (!string.IsNullOrWhiteSpace(formAct.StartDate) && DateTime.TryParse(formAct.StartDate, out var actStart) && actStart.Year >= 2000)
+                                    {
+                                        startDate = actStart;
+                                    }
+                                    if (!string.IsNullOrWhiteSpace(formAct.EndDate) && DateTime.TryParse(formAct.EndDate, out var actEnd) && actEnd.Year >= 2000)
+                                    {
+                                        endDate = actEnd;
+                                    }
+                                }
+                            }
+                            catch { }
+                        }
+
+                        string receiverDisplayName = dto.PaymentReceiver ?? "Dipto";
+                        if (long.TryParse(dto.PaymentReceiver, out long accId) && accId > 0)
+                        {
+                            var acc = await _db.CourseAccountant.AsNoTracking().FirstOrDefaultAsync(a => a.CourseAccountantId == accId);
+                            if (acc != null && !string.IsNullOrWhiteSpace(acc.Name))
+                            {
+                                receiverDisplayName = acc.Name;
+                            }
+                        }
+
+                        string subject = $"[Climbers' Circle] Registration Confirmed ({regNumber}) - {courseName} {courseYear}";
+                        string htmlTemplate = BuildEnrollmentConfirmationEmailTemplate(
+                            dto,
+                            regNumber,
+                            enrollStatus,
+                            courseName,
+                            courseYear,
+                            totalCourseFee,
+                            paymentAmt,
+                            receiverDisplayName,
+                            startDate,
+                            endDate);
+
+                        await _emailService.SendEmailAsync(candidateEmail, htmlTemplate, subject);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logService.LogCustom(ex.Message, "CourseManagement_CreateEnrollment_SendEmail");
+                }
+            }
+
+            return spResult;
+        }
+
+        private static string GetOrdinalDaySuffix(int day)
+        {
+            if (day % 100 >= 11 && day % 100 <= 13) return $"{day}th";
+            return (day % 10) switch
+            {
+                1 => $"{day}st",
+                2 => $"{day}nd",
+                3 => $"{day}rd",
+                _ => $"{day}th"
+            };
+        }
+
+        private static string BuildEnrollmentConfirmationEmailTemplate(
+            CreateCourseEnrollmentRequestDto dto,
+            string regNumber,
+            string enrollStatus,
+            string courseName,
+            int courseYear,
+            decimal totalCourseFee,
+            decimal paid,
+            string receiverDisplayName,
+            DateTime startDate,
+            DateTime endDate)
+        {
+            string fullName = dto.Person?.FullName ?? dto.FullName ?? "Participant";
+            string parentName = dto.Person?.FatherMotherName ?? dto.FatherMotherName ?? "N/A";
+            string phone = dto.Person?.PhoneNumber ?? dto.PhoneNumber ?? "N/A";
+            string email = dto.Person?.Email ?? dto.Email ?? "N/A";
+            string gender = dto.Person?.Gender ?? dto.Gender ?? "N/A";
+            DateTime? dob = dto.Person?.DateOfBirth ?? dto.DateOfBirth;
+            string dobDisplay = dob.HasValue ? dob.Value.ToString("dd MMM yyyy") : "N/A";
+            string bloodGroup = dto.Person?.BloodGroup ?? dto.BloodGroup ?? "N/A";
+            string foodHabit = dto.Person?.FoodHabit ?? dto.FoodHabit ?? "VEG";
+            string height = dto.Person?.Height ?? dto.Height ?? "";
+            string weight = dto.Person?.Weight ?? dto.Weight ?? "";
+            string heightDisplay = !string.IsNullOrWhiteSpace(height) ? $"{height} cm" : "N/A";
+            string weightDisplay = !string.IsNullOrWhiteSpace(weight) ? $"{weight} Kg" : "N/A";
+            string address = dto.Person?.Address ?? dto.Address ?? "N/A";
+            string remarks = dto.Remarks ?? "";
+
+            bool isOfficial = courseName.Equals("Official", StringComparison.OrdinalIgnoreCase) ||
+                              courseName.Contains("OFFICIAL", StringComparison.OrdinalIgnoreCase) ||
+                              courseName.Contains("OFFICAL", StringComparison.OrdinalIgnoreCase);
+            string displayCourseName = isOfficial ? "Official" : courseName;
+            string roleOrCourseLabel = isOfficial ? "Role / Category" : "Course Applied For";
+            string participantLabel = isOfficial ? "Official Name" : "Participant Name";
+            string introParagraph = isOfficial
+                ? $"Congratulations! Your registration as an <strong>Official ({courseYear})</strong> at <strong>Climbers' Circle</strong> has been confirmed. Please find your official enrollment &amp; payment receipt below."
+                : $"Congratulations! Your application for the <strong>{WebUtility.HtmlEncode(displayCourseName)} ({courseYear})</strong> training course at <strong>Climbers' Circle</strong> has been successfully received and enrolled. Please find your official enrollment &amp; payment receipt below.";
+
+            decimal due = Math.Max(0m, totalCourseFee - paid);
+            string statusColor = enrollStatus.Equals("CONFIRMED", StringComparison.OrdinalIgnoreCase) ? "#16a34a" : "#d97706";
+            string payDateDisplay = (dto.PaymentDate ?? DateTime.Now).ToString("dd MMM yyyy");
+            string paymentMode = !string.IsNullOrWhiteSpace(dto.PaymentMode) ? dto.PaymentMode : "UPI";
+            string txnRef = !string.IsNullOrWhiteSpace(dto.TransactionReference) ? dto.TransactionReference : "N/A";
+
+            DateTime reportingDate = startDate.Year >= 2000 ? startDate.AddDays(-1) : new DateTime(courseYear, 12, 27);
+            DateTime returnDate = endDate.Year >= 2000 ? endDate.AddDays(1) : new DateTime(courseYear + 1, 1, 1);
+            string reportingText = !string.IsNullOrWhiteSpace(dto.ReportingDateText)
+                ? dto.ReportingDateText.Trim()
+                : $"{GetOrdinalDaySuffix(reportingDate.Day)} {reportingDate:MMMM yyyy}";
+            string returnText = !string.IsNullOrWhiteSpace(dto.ReturnDateText)
+                ? dto.ReturnDateText.Trim()
+                : $"{GetOrdinalDaySuffix(returnDate.Day)} {returnDate:MMMM yyyy}";
+
+            return $@"
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset=""utf-8"" />
+    <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"" />
+    <title>Course Registration Confirmation - Climbers' Circle</title>
+</head>
+<body style=""margin:0; padding:0; background-color:#f1f5f9; font-family:'Segoe UI', Roboto, Arial, sans-serif; color:#1e293b;"">
+    <table width=""100%"" cellpadding=""0"" cellspacing=""0"" style=""background-color:#f1f5f9; padding:28px 12px;"">
+        <tr>
+            <td align=""center"">
+                <table width=""680"" cellpadding=""0"" cellspacing=""0"" style=""max-width:680px; width:100%; background-color:#ffffff; border-radius:14px; overflow:hidden; box-shadow:0 10px 30px rgba(0,0,0,0.08); border:1px solid #e2e8f0;"">
+                    
+                    <!-- HEADER -->
+                    <tr>
+                        <td style=""background:linear-gradient(135deg, #111318 0%, #1f2430 100%); padding:28px 32px; border-bottom:4px solid #b08b45; text-align:center;"">
+                            <div style=""display:inline-block; background:rgba(176,139,69,0.18); border:1px solid #b08b45; color:#e2c178; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; padding:5px 14px; border-radius:20px; margin-bottom:10px;"">
+                                Official Course Registration Confirmation
+                            </div>
+                            <h1 style=""margin:0; color:#ffffff; font-size:26px; font-weight:800; letter-spacing:0.8px; text-transform:uppercase;"">
+                                CLIMBERS' CIRCLE
+                            </h1>
+                            <p style=""margin:6px 0 0 0; color:#cbd5e1; font-size:13px;"">
+                                1923 Chattra Samity, Raja Subodh Mullick Square, Kolkata - 700013
+                            </p>
+                            <p style=""margin:4px 0 0 0; color:#b08b45; font-size:12.5px; font-weight:600;"">
+                                climberscircle@gmail.com &nbsp;|&nbsp; www.climberscircle.com
+                            </p>
+                        </td>
+                    </tr>
+
+                    <!-- GREETING & STATUS BAR -->
+                    <tr>
+                        <td style=""padding:28px 32px 16px 32px;"">
+                            <table width=""100%"" cellpadding=""0"" cellspacing=""0"" style=""background-color:#f8fafc; border:1px solid #e2e8f0; border-left:5px solid {statusColor}; border-radius:8px; padding:16px 20px; margin-bottom:20px;"">
+                                <tr>
+                                    <td>
+                                        <div style=""font-size:12px; color:#64748b; text-transform:uppercase; font-weight:700; letter-spacing:0.5px;"">Registration Number</div>
+                                        <div style=""font-size:20px; font-weight:800; color:#0f172a; margin-top:2px;"">{WebUtility.HtmlEncode(regNumber)}</div>
+                                    </td>
+                                    <td align=""right"">
+                                        <span style=""display:inline-block; background-color:{statusColor}; color:#ffffff; font-size:12px; font-weight:700; padding:6px 14px; border-radius:20px; letter-spacing:0.6px; text-transform:uppercase;"">
+                                            {WebUtility.HtmlEncode(enrollStatus)}
+                                        </span>
+                                        <div style=""font-size:12px; color:#64748b; margin-top:6px;"">Date: {DateTime.Now:dd MMM yyyy}</div>
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <p style=""margin:0 0 10px 0; font-size:15px; color:#1e293b;"">
+                                Dear <strong>{WebUtility.HtmlEncode(fullName)}</strong>,
+                            </p>
+                            <p style=""margin:0; font-size:14px; line-height:1.6; color:#475569;"">
+                                {introParagraph}
+                            </p>
+                        </td>
+                    </tr>
+
+                    <!-- COURSE & CANDIDATE DETAILS -->
+                    <tr>
+                        <td style=""padding:8px 32px 20px 32px;"">
+                            <h3 style=""margin:0 0 12px 0; font-size:14px; font-weight:700; color:#a01c2b; text-transform:uppercase; letter-spacing:0.6px; border-bottom:2px solid #f1f5f9; padding-bottom:8px;"">
+                                1. {(isOfficial ? "Official &amp; Course Information" : "Candidate &amp; Course Information")}
+                            </h3>
+                            <table width=""100%"" cellpadding=""7"" cellspacing=""0"" style=""font-size:13.5px; border-collapse:collapse;"">
+                                <tr style=""background-color:#f8fafc;"">
+                                    <td width=""36%"" style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">{roleOrCourseLabel}</td>
+                                    <td style=""color:#0f172a; font-weight:700; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(displayCourseName)} ({courseYear})</td>
+                                </tr>
+                                <tr>
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">{participantLabel}</td>
+                                    <td style=""color:#0f172a; font-weight:700; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(fullName)}</td>
+                                </tr>
+                                <tr style=""background-color:#f8fafc;"">
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Father's / Mother's Name</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(parentName)}</td>
+                                </tr>
+                                <tr>
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Contact Number</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(phone)}</td>
+                                </tr>
+                                <tr style=""background-color:#f8fafc;"">
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Email Address</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(email)}</td>
+                                </tr>
+                                <tr>
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Gender &amp; Date of Birth</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(gender)} &nbsp;|&nbsp; DOB: {dobDisplay}</td>
+                                </tr>
+                                <tr style=""background-color:#f8fafc;"">
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Blood Group &amp; Food Habit</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">Blood Group: <strong>{WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(bloodGroup) ? "N/A" : bloodGroup)}</strong> &nbsp;|&nbsp; Food: <strong>{WebUtility.HtmlEncode(foodHabit)}</strong></td>
+                                </tr>
+                                <tr>
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Height &amp; Weight</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">Height: {WebUtility.HtmlEncode(heightDisplay)} &nbsp;|&nbsp; Weight: {WebUtility.HtmlEncode(weightDisplay)}</td>
+                                </tr>
+                                <tr style=""background-color:#f8fafc;"">
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Residential Address</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(address)}</td>
+                                </tr>
+                                {(!string.IsNullOrWhiteSpace(remarks) ? $@"
+                                <tr>
+                                    <td style=""color:#64748b; font-weight:600; border-bottom:1px solid #f1f5f9;"">Additional Details</td>
+                                    <td style=""color:#0f172a; border-bottom:1px solid #f1f5f9;"">{WebUtility.HtmlEncode(remarks)}</td>
+                                </tr>" : "")}
+                            </table>
+                        </td>
+                    </tr>
+
+                    <!-- PAYMENT RECEIPT SUMMARY -->
+                    <tr>
+                        <td style=""padding:0 32px 22px 32px;"">
+                            <h3 style=""margin:0 0 12px 0; font-size:14px; font-weight:700; color:#16a34a; text-transform:uppercase; letter-spacing:0.6px; border-bottom:2px solid #f1f5f9; padding-bottom:8px;"">
+                                2. Payment Receipt &amp; Fee Summary
+                            </h3>
+                            <table width=""100%"" cellpadding=""10"" cellspacing=""0"" style=""background-color:#f0fdf4; border:1px solid #bbf7d0; border-radius:10px; font-size:13.5px;"">
+                                <tr>
+                                    <td width=""33%"" align=""center"" style=""border-right:1px solid #bbf7d0;"">
+                                        <div style=""font-size:11.5px; color:#64748b; text-transform:uppercase; font-weight:700;"">Total Course Fee</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#0f172a; margin-top:4px;"">₹{totalCourseFee:N2}</div>
+                                    </td>
+                                    <td width=""33%"" align=""center"" style=""border-right:1px solid #bbf7d0;"">
+                                        <div style=""font-size:11.5px; color:#15803d; text-transform:uppercase; font-weight:700;"">Amount Paid</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#16a34a; margin-top:4px;"">₹{paid:N2}</div>
+                                    </td>
+                                    <td width=""34%"" align=""center"">
+                                        <div style=""font-size:11.5px; color:#b91c1c; text-transform:uppercase; font-weight:700;"">Balance Payable</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#dc2626; margin-top:4px;"">₹{due:N2}</div>
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <table width=""100%"" cellpadding=""6"" cellspacing=""0"" style=""margin-top:10px; font-size:13px; color:#334155;"">
+                                <tr>
+                                    <td><strong>Payment Mode:</strong> {WebUtility.HtmlEncode(paymentMode)}</td>
+                                    <td><strong>Payment Receiver:</strong> {WebUtility.HtmlEncode(receiverDisplayName)}</td>
+                                </tr>
+                                <tr>
+                                    <td><strong>Transaction Ref / UTR:</strong> <span style=""font-family:monospace; font-weight:700; color:#0f172a;"">{WebUtility.HtmlEncode(txnRef)}</span></td>
+                                    <td><strong>Payment Date:</strong> {payDateDisplay}</td>
+                                </tr>
+                            </table>
+                            <div style=""margin-top:8px; font-size:12px; color:#b91c1c; font-weight:600;"">
+                                * NB: In case of cancellation, advance payment will not be refunded.
+                            </div>
+                        </td>
+                    </tr>
+
+                    <!-- JOINING & REPORTING SCHEDULE -->
+                    <tr>
+                        <td style=""padding:0 32px 24px 32px;"">
+                            <h3 style=""margin:0 0 12px 0; font-size:14px; font-weight:700; color:#b08b45; text-transform:uppercase; letter-spacing:0.6px; border-bottom:2px solid #f1f5f9; padding-bottom:8px;"">
+                                3. Joining, Reporting &amp; Discipline Instructions
+                            </h3>
+                            <div style=""background-color:#fffbeb; border:1px solid #fde68a; border-left:4px solid #d97706; border-radius:8px; padding:14px 16px; font-size:13px; line-height:1.6; color:#334155;"">
+                                <p style=""margin:0 0 8px 0;"">
+                                    <strong>Reporting Point &amp; Time:</strong> Participants are requested to report to Club Officials in front of the Enquiry Booth at <strong>Howrah Station (New Complex)</strong> on <strong>{WebUtility.HtmlEncode(reportingText)} at 10:00 PM</strong> along with their luggage.
+                                </p>
+                                <p style=""margin:0 0 8px 0;"">
+                                    <strong>Contact Officials:</strong> Tanmay (<strong>9903416262</strong>) &nbsp;/&nbsp; Santosh (<strong>8337018081</strong>) &nbsp;/&nbsp; Prabir (<strong>9831002109</strong>)
+                                </p>
+                                <p style=""margin:0 0 8px 0;"">
+                                    <strong>Expected Return:</strong> At Howrah Station on <strong>{WebUtility.HtmlEncode(returnText)} at approx. 4:30 AM</strong>.
+                                </p>
+                                <p style=""margin:0; color:#92400e; font-weight:600;"">
+                                    <strong>Strict Discipline Policy:</strong> Our training course is a serious outdoor training program. Mobile phones will not be allowed from 5:30 AM till 9:30 PM during the course.
+                                </p>
+                            </div>
+                        </td>
+                    </tr>
+
+                    <!-- FOOTER -->
+                    <tr>
+                        <td style=""background-color:#0f172a; padding:20px 32px; text-align:center; color:#94a3b8; font-size:12px;"">
+                            <p style=""margin:0 0 4px 0; color:#e2e8f0; font-weight:600;"">Climbers' Circle &bull; Built on Rock, Proven in the Mountains</p>
+                            <p style=""margin:0;"">1923 Chattra Samity, Raja Subodh Mullick Square, Kolkata-700013 &bull; climberscircle@gmail.com &bull; www.climberscircle.com</p>
+                        </td>
+                    </tr>
+
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>";
         }
 
         /***************************************
@@ -477,7 +849,7 @@ namespace Project.Api.Controllers
             };
 
             object? paymentObj = null;
-            if (dto.Payment != null && dto.Payment.PaymentId.HasValue && dto.Payment.PaymentId.Value > 0)
+            if (dto.Payment != null && ((dto.Payment.PaymentId.HasValue && dto.Payment.PaymentId.Value > 0) || (dto.Payment.Amount ?? 0) > 0))
             {
                 paymentObj = dto.Payment;
             }
@@ -494,16 +866,16 @@ namespace Project.Api.Controllers
                     Remarks = dto.PaymentRemarks ?? dto.Remarks
                 };
             }
-            else
+            else if ((dto.PaymentAmount ?? 0) > 0)
             {
                 paymentObj = new
                 {
                     PaymentDate = dto.PaymentDate ?? DateTime.Now,
-                    Amount = dto.PaymentAmount ?? 0,
+                    Amount = dto.PaymentAmount.Value,
                     dto.PaymentMode,
                     dto.PaymentReceiver,
                     dto.TransactionReference,
-                    dto.Remarks
+                    Remarks = dto.PaymentRemarks ?? dto.Remarks
                 };
             }
 
@@ -621,6 +993,307 @@ namespace Project.Api.Controllers
                 new SqlParameter("@EnrollmentId", id) { SqlDbType = SqlDbType.BigInt }
             };
             return await ExecuteSpAsync(15, null, extraParams);
+        }
+
+        /***************************************
+         * Title - Resend Enrollment Confirmation Email
+         * Route - POST api/CourseManagement/resend-enrollment-email/{id}
+         ***************************************/
+        [AllowAnonymous]
+        [HttpPost]
+        [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(StatusCodes.Status404NotFound)]
+        [Route("resend-enrollment-email/{id:long}", Name = "ResendEnrollmentEmail")]
+        public async Task<ActionResult<ApiResponse>> ResendEnrollmentEmail(long id)
+        {
+            try
+            {
+                if (id <= 0)
+                {
+                    return _responseService.Error("Invalid Enrollment ID.");
+                }
+
+                var extraParams = new List<SqlParameter>
+                {
+                    new SqlParameter("@OPERATION_ID", 15) { SqlDbType = SqlDbType.Int, Direction = ParameterDirection.Input },
+                    new SqlParameter("@EnrollmentId", id) { SqlDbType = SqlDbType.BigInt, Direction = ParameterDirection.Input }
+                };
+
+                string responseDetails = await _unitofWork.courseManagementRepository.CallStoreProcedure("Sp_Circle_CourseManagement", extraParams.ToArray());
+                if (string.IsNullOrWhiteSpace(responseDetails))
+                {
+                    return _responseService.NotFound("Enrollment record not found.");
+                }
+
+                JObject spJson = JObject.Parse(responseDetails);
+                if (spJson["Status"] == null || !Convert.ToBoolean(spJson["Status"]))
+                {
+                    return _responseService.NotFound(spJson["Response"]?.ToString() ?? "Enrollment record not found.");
+                }
+
+                JToken? dataToken = spJson["Response"];
+                if (dataToken == null)
+                {
+                    return _responseService.NotFound("Enrollment details not found.");
+                }
+
+                JObject dataObj = dataToken is JArray arr && arr.Count > 0
+                    ? (JObject)arr[0]
+                    : (dataToken as JObject ?? JObject.Parse(dataToken.ToString()));
+
+                JToken enrollToken = dataObj["Enrollment"] ?? dataObj["enrollment"] ?? dataObj[" EnrollmentDetails"] ?? dataObj["EnrollmentDetails"] ?? dataObj["enrollmentDetails"] ?? dataObj;
+                if (enrollToken is JArray eArr && eArr.Count > 0) enrollToken = eArr[0];
+                JToken personToken = dataObj["Person"] ?? dataObj["person"] ?? enrollToken["Person"] ?? enrollToken["person"] ?? dataObj;
+                if (personToken is JArray pArr && pArr.Count > 0) personToken = pArr[0];
+                JToken batchToken = dataObj["Batch"] ?? dataObj["batch"] ?? dataObj["Course"] ?? dataObj["course"] ?? enrollToken["Batch"] ?? enrollToken["batch"] ?? dataObj;
+                if (batchToken is JArray bArr && bArr.Count > 0) batchToken = bArr[0];
+                JToken? paymentsToken = dataObj["Payments"] ?? dataObj["payments"] ?? enrollToken["Payments"] ?? enrollToken["payments"];
+
+                static string GetStr(JToken? tok, params string[] keys)
+                {
+                    if (tok == null) return "";
+                    if (tok is JArray arr && arr.Count > 0) tok = arr[0];
+                    if (tok is not JObject obj) return "";
+                    foreach (var k in keys)
+                    {
+                        var prop = obj.Properties().FirstOrDefault(p => p.Name.Equals(k, StringComparison.OrdinalIgnoreCase));
+                        if (prop != null && prop.Value.Type != JTokenType.Null)
+                        {
+                            return prop.Value.ToString().Trim();
+                        }
+                    }
+                    return "";
+                }
+
+                static decimal GetDec(JToken? tok, params string[] keys)
+                {
+                    string s = GetStr(tok, keys);
+                    return decimal.TryParse(s, out decimal d) ? d : 0m;
+                }
+
+                static int GetInt(JToken? tok, params string[] keys)
+                {
+                    string s = GetStr(tok, keys);
+                    return int.TryParse(s, out int i) ? i : 0;
+                }
+
+                static DateTime? GetDate(JToken? tok, params string[] keys)
+                {
+                    string s = GetStr(tok, keys);
+                    return DateTime.TryParse(s, out DateTime dt) && dt.Year >= 1900 ? dt : null;
+                }
+
+                string candidateEmail = GetStr(personToken, "Email", "email");
+                if (string.IsNullOrWhiteSpace(candidateEmail))
+                {
+                    candidateEmail = GetStr(enrollToken, "Email", "email");
+                }
+
+                if (string.IsNullOrWhiteSpace(candidateEmail))
+                {
+                    return _responseService.Error("No email address is registered for this candidate. Please edit the candidate profile and add an email address first.");
+                }
+
+                long courseBatchId = (long)GetDec(enrollToken, "CourseBatchId", "BatchId");
+                if (courseBatchId <= 0) courseBatchId = (long)GetDec(batchToken, "CourseBatchId", "BatchId");
+                if (courseBatchId <= 0) courseBatchId = (long)GetDec(dataObj, "CourseBatchId", "BatchId");
+
+                var dbEnroll = await _db.CourseEnrollment.AsNoTracking().FirstOrDefaultAsync(e => e.EnrollmentId == id);
+                if (dbEnroll != null && courseBatchId <= 0)
+                {
+                    courseBatchId = dbEnroll.CourseBatchId;
+                }
+
+                string regNumber = GetStr(enrollToken, "RegistrationNumber");
+                if (string.IsNullOrWhiteSpace(regNumber) && dbEnroll != null && !string.IsNullOrWhiteSpace(dbEnroll.RegistrationNumber))
+                {
+                    regNumber = dbEnroll.RegistrationNumber;
+                }
+                if (string.IsNullOrWhiteSpace(regNumber)) regNumber = $"REG-#{id}";
+
+                string enrollStatus = GetStr(enrollToken, "EnrollmentStatus", "Status");
+                if (string.IsNullOrWhiteSpace(enrollStatus) && dbEnroll != null && !string.IsNullOrWhiteSpace(dbEnroll.Status))
+                {
+                    enrollStatus = dbEnroll.Status;
+                }
+                if (string.IsNullOrWhiteSpace(enrollStatus)) enrollStatus = "CONFIRMED";
+
+                string courseName = GetStr(enrollToken, "CourseName");
+                if (string.IsNullOrWhiteSpace(courseName)) courseName = GetStr(batchToken, "CourseName");
+                if (string.IsNullOrWhiteSpace(courseName)) courseName = GetStr(dataObj, "CourseName");
+                if (string.IsNullOrWhiteSpace(courseName)) courseName = "Training Course";
+
+                int courseYear = GetInt(enrollToken, "CourseYear");
+                if (courseYear <= 0) courseYear = GetInt(batchToken, "CourseYear");
+                if (courseYear <= 0) courseYear = GetInt(dataObj, "CourseYear");
+                if (courseYear <= 0) courseYear = DateTime.Now.Year;
+
+                decimal totalCourseFee = GetDec(enrollToken, "TotalCourseFee", "CourseFee");
+                if (totalCourseFee <= 0) totalCourseFee = GetDec(batchToken, "TotalCourseFee", "CourseFee");
+                if (totalCourseFee <= 0) totalCourseFee = GetDec(dataObj, "TotalCourseFee", "CourseFee");
+                if (totalCourseFee <= 0) totalCourseFee = 4000m;
+
+                DateTime startDate = new DateTime(courseYear, 12, 28);
+                DateTime endDate = new DateTime(courseYear, 12, 31);
+
+                if (courseBatchId > 0)
+                {
+                    var batch = await _db.CourseBatch.AsNoTracking().FirstOrDefaultAsync(b => b.CourseBatchId == courseBatchId);
+                    if (batch != null)
+                    {
+                        if (batch.CourseYear.HasValue && batch.CourseYear.Value > 0) courseYear = batch.CourseYear.Value;
+                        if (batch.TotalCourseFee > 0) totalCourseFee = batch.TotalCourseFee;
+                        if (batch.CourseStartDate.HasValue && batch.CourseStartDate.Value.Year == courseYear)
+                        {
+                            startDate = batch.CourseStartDate.Value;
+                        }
+                        if (batch.CourseEndDate.HasValue && batch.CourseEndDate.Value.Year >= courseYear)
+                        {
+                            endDate = batch.CourseEndDate.Value;
+                        }
+
+                        var course = await _db.Course.AsNoTracking().FirstOrDefaultAsync(c => c.CourseId == batch.CourseId);
+                        if (course != null && !string.IsNullOrWhiteSpace(course.CourseName))
+                        {
+                            courseName = course.CourseId == 5 ||
+                                         course.CourseName.Contains("OFFICIAL", StringComparison.OrdinalIgnoreCase) ||
+                                         course.CourseName.Contains("OFFICAL", StringComparison.OrdinalIgnoreCase)
+                                ? "Official"
+                                : course.CourseName;
+                        }
+                    }
+                }
+
+                if (courseName.Contains("OFFICIAL", StringComparison.OrdinalIgnoreCase) ||
+                    courseName.Contains("OFFICAL", StringComparison.OrdinalIgnoreCase))
+                {
+                    courseName = "Official";
+                }
+
+                try
+                {
+                    var formAct = await _db.ActivitieDetails.AsNoTracking()
+                        .Where(a => a.IsActive == true && a.IsDeleted != true && a.StartDate != null)
+                        .OrderByDescending(a => a.ActivitieDetailsId)
+                        .FirstOrDefaultAsync();
+                    if (formAct != null)
+                    {
+                        if (!string.IsNullOrWhiteSpace(formAct.StartDate) && DateTime.TryParse(formAct.StartDate, out var actStart) && actStart.Year >= 2000)
+                        {
+                            startDate = actStart;
+                        }
+                        if (!string.IsNullOrWhiteSpace(formAct.EndDate) && DateTime.TryParse(formAct.EndDate, out var actEnd) && actEnd.Year >= 2000)
+                        {
+                            endDate = actEnd;
+                        }
+                    }
+                }
+                catch { }
+
+                decimal totalPaid = GetDec(enrollToken, "TotalPaid", "PaidAmount", "Paid");
+                string paymentMode = "UPI";
+                string txnRef = "N/A";
+                DateTime payDate = GetDate(enrollToken, "RegistrationDate") ?? DateTime.Now;
+                string rawReceiver = "Dipto";
+
+                var payments = await _db.CoursePayment.AsNoTracking()
+                    .Where(p => p.EnrollmentId == id && p.Amount > 0)
+                    .OrderByDescending(p => p.Amount)
+                    .ThenByDescending(p => p.PaymentDate)
+                    .ToListAsync();
+
+                if (payments.Count > 0)
+                {
+                    totalPaid = payments.Sum(p => p.Amount);
+                    var primaryPay = payments[0];
+                    if (!string.IsNullOrWhiteSpace(primaryPay.PaymentMode)) paymentMode = primaryPay.PaymentMode;
+                    if (!string.IsNullOrWhiteSpace(primaryPay.TransactionReference)) txnRef = primaryPay.TransactionReference;
+                    payDate = primaryPay.PaymentDate;
+                    if (!string.IsNullOrWhiteSpace(primaryPay.PaymentReceiver)) rawReceiver = primaryPay.PaymentReceiver;
+                }
+                else if (paymentsToken is JArray payArr && payArr.Count > 0)
+                {
+                    var firstPay = payArr.FirstOrDefault(p => GetDec(p, "Amount") > 0) ?? payArr[0];
+                    if (totalPaid <= 0) totalPaid = payArr.Sum(p => GetDec(p, "Amount"));
+                    string pm = GetStr(firstPay, "PaymentMode", "Mode");
+                    if (!string.IsNullOrWhiteSpace(pm)) paymentMode = pm;
+                    string tr = GetStr(firstPay, "TransactionReference", "TxnRef");
+                    if (!string.IsNullOrWhiteSpace(tr)) txnRef = tr;
+                    payDate = GetDate(firstPay, "PaymentDate") ?? payDate;
+                    string pr = GetStr(firstPay, "PaymentReceiver", "Receiver");
+                    if (!string.IsNullOrWhiteSpace(pr)) rawReceiver = pr;
+                }
+
+                string receiverDisplayName = rawReceiver;
+                if (long.TryParse(rawReceiver, out long accId) && accId > 0)
+                {
+                    var acc = await _db.CourseAccountant.AsNoTracking().FirstOrDefaultAsync(a => a.CourseAccountantId == accId);
+                    if (acc != null && !string.IsNullOrWhiteSpace(acc.Name))
+                    {
+                        receiverDisplayName = acc.Name;
+                    }
+                }
+
+                string rawGender = GetStr(personToken, "Gender");
+                string genderFull = rawGender.ToUpperInvariant() switch
+                {
+                    "F" or "FEMALE" => "FEMALE",
+                    "O" or "OTHER" => "OTHER",
+                    _ => "MALE"
+                };
+
+                var templateDto = new CreateCourseEnrollmentRequestDto
+                {
+                    CourseBatchId = courseBatchId,
+                    RegistrationNumber = regNumber,
+                    ReferencePerson = GetStr(enrollToken, "ReferencePerson"),
+                    FormSubmitted = true,
+                    Status = enrollStatus,
+                    Remarks = GetStr(enrollToken, "Remarks"),
+                    FullName = GetStr(personToken, "FullName", "Name", "ParticipantName"),
+                    PhoneNumber = GetStr(personToken, "PhoneNumber", "Phone"),
+                    Email = candidateEmail,
+                    Gender = genderFull,
+                    DateOfBirth = GetDate(personToken, "DateOfBirth"),
+                    FatherMotherName = GetStr(personToken, "FatherMotherName", "FatherOrMotherName"),
+                    Address = GetStr(personToken, "Address"),
+                    Profession = GetStr(personToken, "Profession"),
+                    MotherTongue = GetStr(personToken, "MotherTongue"),
+                    Height = GetStr(personToken, "Height"),
+                    Weight = GetStr(personToken, "Weight"),
+                    BloodGroup = GetStr(personToken, "BloodGroup"),
+                    FoodHabit = GetStr(personToken, "FoodHabit"),
+                    PhysicalProblem = GetStr(personToken, "PhysicalProblem"),
+                    InitialPaymentAmount = totalPaid,
+                    PaymentDate = payDate,
+                    PaymentMode = paymentMode,
+                    PaymentReceiver = receiverDisplayName,
+                    TransactionReference = txnRef
+                };
+
+                string subject = $"[Climbers' Circle] Registration Confirmed ({regNumber}) - {courseName} {courseYear}";
+                string htmlTemplate = BuildEnrollmentConfirmationEmailTemplate(
+                    templateDto,
+                    regNumber,
+                    enrollStatus,
+                    courseName,
+                    courseYear,
+                    totalCourseFee,
+                    totalPaid,
+                    receiverDisplayName,
+                    startDate,
+                    endDate);
+
+                await _emailService.SendEmailAsync(candidateEmail, htmlTemplate, subject);
+
+                return _responseService.Success($"Confirmation email resent successfully to {candidateEmail}.");
+            }
+            catch (Exception ex)
+            {
+                _logService.LogCustom(ex.Message, "CourseManagement_ResendEnrollmentEmail");
+                return _responseService.Error($"Failed to send email: {ex.Message}");
+            }
         }
 
         #endregion

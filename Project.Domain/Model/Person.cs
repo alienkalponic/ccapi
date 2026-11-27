@@ -40,8 +40,7 @@ namespace Project.Domain.Model
         [StringLength(20)]
         public string? Height { get; set; }
 
-        [StringLength(20)]
-        public string? Weight { get; set; }
+        public decimal? Weight { get; set; }
 
         [StringLength(10)]
         public string? BloodGroup { get; set; }

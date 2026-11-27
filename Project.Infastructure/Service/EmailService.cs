@@ -1,7 +1,12 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Mail;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -9,25 +14,159 @@ namespace Project.Infastructure.Service
 {
     public class EmailService
     {
+        private const string SenderEmail = "climberscircle@gmail.com";
+        private const string SenderDisplayName = "Climbers' Circle";
+        // Replace with your 16-character Gmail App Password for climberscircle@gmail.com
+        private const string GmailAppPassword = "kicj hvjk aadl gbhr";
+
         public async Task SendEmailAsync(string emailTo, string Template, string Subject)
         {
-            var message = new MailMessage();
-            message.From = new MailAddress("climberscircle@gmail.com");
-            message.Subject=Subject;
-            message.To.Add(new MailAddress(emailTo.Trim()));
+            if (string.IsNullOrWhiteSpace(emailTo))
+                return;
+
+            string cleanRecipient = emailTo.Trim();
+            string cleanPassword = GmailAppPassword.Replace(" ", "").Trim();
+
+            // 1. Try implicit SSL on IPv4 port 465 first (bypasses IPv6 port 587 STARTTLS hang/drop on Windows)
+            try
+            {
+                await SendViaImplicitSslPort465Async(cleanRecipient, Template, Subject, cleanPassword);
+                return;
+            }
+            catch (SmtpException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall back to standard SmtpClient on port 587 if port 465 socket fails
+            }
+
+            using var message = new MailMessage();
+            message.From = new MailAddress(SenderEmail, SenderDisplayName);
+            message.Subject = Subject;
+            message.To.Add(new MailAddress(cleanRecipient));
             message.Body = Template;
             message.IsBodyHtml = true;
+            message.BodyEncoding = Encoding.UTF8;
+            message.SubjectEncoding = Encoding.UTF8;
 
             using var client = new SmtpClient("smtp.gmail.com")
             {
                 Port = 587,
                 UseDefaultCredentials = false,
-                Credentials = new System.Net.NetworkCredential("climberscircle@gmail.com", "pxhj ssbt spnp yxmr"), // Replace with your Gmail password or app password
-                EnableSsl = true
+                Credentials = new NetworkCredential(SenderEmail, cleanPassword),
+                EnableSsl = true,
+                DeliveryMethod = SmtpDeliveryMethod.Network,
+                Timeout = 25000
             };
-            client.Send(message);
-            
+            await client.SendMailAsync(message);
+        }
 
+        private static async Task SendViaImplicitSslPort465Async(string emailTo, string htmlBody, string subject, string password)
+        {
+            const string smtpHost = "smtp.gmail.com";
+            const int smtpPort = 465;
+
+            IPAddress[] addresses = await Dns.GetHostAddressesAsync(smtpHost);
+            IPAddress targetIp = addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)
+                                 ?? addresses.First();
+
+            using var tcpClient = new TcpClient(targetIp.AddressFamily)
+            {
+                ReceiveTimeout = 25000,
+                SendTimeout = 25000
+            };
+
+            await tcpClient.ConnectAsync(targetIp, smtpPort);
+
+            using var sslStream = new SslStream(tcpClient.GetStream(), false);
+            await sslStream.AuthenticateAsClientAsync(smtpHost, null, SslProtocols.Tls12 | SslProtocols.Tls13, false);
+
+            using var reader = new StreamReader(sslStream, Encoding.ASCII);
+            using var writer = new StreamWriter(sslStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
+
+            static async Task<string> ReadSmtpResponseAsync(StreamReader r)
+            {
+                var sb = new StringBuilder();
+                while (true)
+                {
+                    string? line = await r.ReadLineAsync();
+                    if (line == null)
+                        throw new IOException("SMTP server closed the connection unexpectedly.");
+                    sb.AppendLine(line);
+                    if (line.Length >= 4 && line[3] == ' ')
+                        break;
+                    if (line.Length < 4)
+                        break;
+                }
+                return sb.ToString().Trim();
+            }
+
+            static void EnsureCode(string response, string expectedPrefix, string step)
+            {
+                if (!response.StartsWith(expectedPrefix, StringComparison.Ordinal))
+                {
+                    throw new SmtpException($"SMTP {step} failed: {response}");
+                }
+            }
+
+            string banner = await ReadSmtpResponseAsync(reader);
+            EnsureCode(banner, "220", "Greeting");
+
+            await writer.WriteLineAsync("EHLO climberscircle.com");
+            string ehloResp = await ReadSmtpResponseAsync(reader);
+            EnsureCode(ehloResp, "250", "EHLO");
+
+            await writer.WriteLineAsync("AUTH LOGIN");
+            string authChallenge1 = await ReadSmtpResponseAsync(reader);
+            EnsureCode(authChallenge1, "334", "AUTH LOGIN");
+
+            await writer.WriteLineAsync(Convert.ToBase64String(Encoding.ASCII.GetBytes(SenderEmail)));
+            string authChallenge2 = await ReadSmtpResponseAsync(reader);
+            EnsureCode(authChallenge2, "334", "AUTH Username");
+
+            await writer.WriteLineAsync(Convert.ToBase64String(Encoding.ASCII.GetBytes(password)));
+            string authResult = await ReadSmtpResponseAsync(reader);
+            if (!authResult.StartsWith("235", StringComparison.Ordinal))
+            {
+                throw new SmtpException($"Gmail SMTP Authentication failed (535): The App Password for '{SenderEmail}' is invalid or expired. Please generate a valid 16-character Google App Password and update GmailAppPassword in EmailService.cs. Server response: {authResult}");
+            }
+
+            await writer.WriteLineAsync($"MAIL FROM:<{SenderEmail}>");
+            string mailFromResp = await ReadSmtpResponseAsync(reader);
+            EnsureCode(mailFromResp, "250", "MAIL FROM");
+
+            await writer.WriteLineAsync($"RCPT TO:<{emailTo}>");
+            string rcptToResp = await ReadSmtpResponseAsync(reader);
+            EnsureCode(rcptToResp, "250", "RCPT TO");
+
+            await writer.WriteLineAsync("DATA");
+            string dataResp = await ReadSmtpResponseAsync(reader);
+            EnsureCode(dataResp, "354", "DATA");
+
+            string encodedSubject = "=?utf-8?B?" + Convert.ToBase64String(Encoding.UTF8.GetBytes(subject)) + "?=";
+            string base64Body = Convert.ToBase64String(Encoding.UTF8.GetBytes(htmlBody), Base64FormattingOptions.InsertLineBreaks);
+
+            var mime = new StringBuilder();
+            mime.AppendLine($"From: \"{SenderDisplayName}\" <{SenderEmail}>");
+            mime.AppendLine($"To: <{emailTo}>");
+            mime.AppendLine($"Reply-To: \"{SenderDisplayName}\" <climberscircle@gmail.com>");
+            mime.AppendLine($"Subject: {encodedSubject}");
+            mime.AppendLine($"Date: {DateTime.Now:R}");
+            mime.AppendLine($"Message-ID: <{Guid.NewGuid():N}@climberscircle.com>");
+            mime.AppendLine("MIME-Version: 1.0");
+            mime.AppendLine("Content-Type: text/html; charset=utf-8");
+            mime.AppendLine("Content-Transfer-Encoding: base64");
+            mime.AppendLine();
+            mime.AppendLine(base64Body);
+            mime.AppendLine(".");
+
+            await writer.WriteAsync(mime.ToString());
+            string sendResp = await ReadSmtpResponseAsync(reader);
+            EnsureCode(sendResp, "250", "Message Send");
+
+            await writer.WriteLineAsync("QUIT");
         }
     }
 }

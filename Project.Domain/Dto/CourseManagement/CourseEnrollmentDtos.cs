@@ -92,6 +92,10 @@ namespace Project.Domain.Dto.CourseManagement
         public string? PaymentMode { get; set; }
         public string? PaymentReceiver { get; set; }
         public string? TransactionReference { get; set; }
+
+        // Optional journey / reporting schedule from registration form
+        public string? ReportingDateText { get; set; }
+        public string? ReturnDateText { get; set; }
     }
 
     public class UpdateCourseEnrollmentRequestDto
