@@ -4,10 +4,12 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Mail;
+using System.Net.Mime;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace Project.Infastructure.Service
@@ -43,13 +45,19 @@ namespace Project.Infastructure.Service
             }
 
             using var message = new MailMessage();
-            message.From = new MailAddress(SenderEmail, SenderDisplayName);
+            message.From = new MailAddress(SenderEmail, SenderDisplayName, Encoding.UTF8);
+            message.ReplyToList.Add(new MailAddress(SenderEmail, SenderDisplayName, Encoding.UTF8));
             message.Subject = Subject;
             message.To.Add(new MailAddress(cleanRecipient));
-            message.Body = Template;
-            message.IsBodyHtml = true;
             message.BodyEncoding = Encoding.UTF8;
             message.SubjectEncoding = Encoding.UTF8;
+
+            string plainTextFallback = StripHtmlToPlainText(Template);
+            var plainView = AlternateView.CreateAlternateViewFromString(plainTextFallback, Encoding.UTF8, MediaTypeNames.Text.Plain);
+            var htmlView = AlternateView.CreateAlternateViewFromString(Template, Encoding.UTF8, MediaTypeNames.Text.Html);
+            message.AlternateViews.Add(plainView);
+            message.AlternateViews.Add(htmlView);
+            message.IsBodyHtml = true;
 
             using var client = new SmtpClient("smtp.gmail.com")
             {
@@ -61,6 +69,18 @@ namespace Project.Infastructure.Service
                 Timeout = 25000
             };
             await client.SendMailAsync(message);
+        }
+
+        private static string StripHtmlToPlainText(string html)
+        {
+            if (string.IsNullOrWhiteSpace(html)) return "";
+            string s = Regex.Replace(html, @"<(style|script)[^>]*>[\s\S]*?</\1>", "", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, @"<(br|p|div|tr|li|h[1-6])[^>]*>", "\r\n", RegexOptions.IgnoreCase);
+            s = Regex.Replace(s, @"<[^>]+>", " ");
+            s = WebUtility.HtmlDecode(s);
+            s = Regex.Replace(s, @"[ \t]+", " ");
+            s = Regex.Replace(s, @"(\r?\n\s*){3,}", "\r\n\r\n");
+            return s.Trim();
         }
 
         private static async Task SendViaImplicitSslPort465Async(string emailTo, string htmlBody, string subject, string password)
@@ -114,7 +134,7 @@ namespace Project.Infastructure.Service
             string banner = await ReadSmtpResponseAsync(reader);
             EnsureCode(banner, "220", "Greeting");
 
-            await writer.WriteLineAsync("EHLO climberscircle.com");
+            await writer.WriteLineAsync("EHLO gmail.com");
             string ehloResp = await ReadSmtpResponseAsync(reader);
             EnsureCode(ehloResp, "250", "EHLO");
 
@@ -146,20 +166,34 @@ namespace Project.Infastructure.Service
             EnsureCode(dataResp, "354", "DATA");
 
             string encodedSubject = "=?utf-8?B?" + Convert.ToBase64String(Encoding.UTF8.GetBytes(subject)) + "?=";
-            string base64Body = Convert.ToBase64String(Encoding.UTF8.GetBytes(htmlBody), Base64FormattingOptions.InsertLineBreaks);
+            string plainText = StripHtmlToPlainText(htmlBody);
+            string base64Plain = Convert.ToBase64String(Encoding.UTF8.GetBytes(plainText), Base64FormattingOptions.InsertLineBreaks);
+            string base64Html = Convert.ToBase64String(Encoding.UTF8.GetBytes(htmlBody), Base64FormattingOptions.InsertLineBreaks);
+            string boundary = $"----=_Part_{Guid.NewGuid():N}";
 
             var mime = new StringBuilder();
             mime.AppendLine($"From: \"{SenderDisplayName}\" <{SenderEmail}>");
             mime.AppendLine($"To: <{emailTo}>");
-            mime.AppendLine($"Reply-To: \"{SenderDisplayName}\" <climberscircle@gmail.com>");
+            mime.AppendLine($"Reply-To: \"{SenderDisplayName}\" <{SenderEmail}>");
             mime.AppendLine($"Subject: {encodedSubject}");
-            mime.AppendLine($"Date: {DateTime.Now:R}");
-            mime.AppendLine($"Message-ID: <{Guid.NewGuid():N}@climberscircle.com>");
+            mime.AppendLine($"Date: {DateTime.UtcNow:R}");
+            mime.AppendLine($"Message-ID: <{Guid.NewGuid():N}@gmail.com>");
             mime.AppendLine("MIME-Version: 1.0");
+            mime.AppendLine($"Content-Type: multipart/alternative; boundary=\"{boundary}\"");
+            mime.AppendLine();
+            mime.AppendLine($"--{boundary}");
+            mime.AppendLine("Content-Type: text/plain; charset=utf-8");
+            mime.AppendLine("Content-Transfer-Encoding: base64");
+            mime.AppendLine();
+            mime.AppendLine(base64Plain);
+            mime.AppendLine();
+            mime.AppendLine($"--{boundary}");
             mime.AppendLine("Content-Type: text/html; charset=utf-8");
             mime.AppendLine("Content-Transfer-Encoding: base64");
             mime.AppendLine();
-            mime.AppendLine(base64Body);
+            mime.AppendLine(base64Html);
+            mime.AppendLine();
+            mime.AppendLine($"--{boundary}--");
             mime.AppendLine(".");
 
             await writer.WriteAsync(mime.ToString());
