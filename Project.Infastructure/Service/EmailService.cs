@@ -28,20 +28,31 @@ namespace Project.Infastructure.Service
 
             string cleanRecipient = emailTo.Trim();
             string cleanPassword = GmailAppPassword.Replace(" ", "").Trim();
+            bool mailTransmittedOnPort465 = false;
 
             // 1. Try implicit SSL on IPv4 port 465 first (bypasses IPv6 port 587 STARTTLS hang/drop on Windows)
             try
             {
-                await SendViaImplicitSslPort465Async(cleanRecipient, Template, Subject, cleanPassword);
+                await SendViaImplicitSslPort465Async(
+                    cleanRecipient,
+                    Template,
+                    Subject,
+                    cleanPassword,
+                    () => { mailTransmittedOnPort465 = true; });
                 return;
             }
             catch (SmtpException)
             {
+                if (mailTransmittedOnPort465)
+                    return;
                 throw;
             }
             catch
             {
-                // Fall back to standard SmtpClient on port 587 if port 465 socket fails
+                // Never fall back to port 587 if DATA payload was already transmitted on port 465
+                // (prevents duplicate emails if QUIT or stream disposal throws an IOException).
+                if (mailTransmittedOnPort465)
+                    return;
             }
 
             using var message = new MailMessage();
@@ -83,7 +94,7 @@ namespace Project.Infastructure.Service
             return s.Trim();
         }
 
-        private static async Task SendViaImplicitSslPort465Async(string emailTo, string htmlBody, string subject, string password)
+        private static async Task SendViaImplicitSslPort465Async(string emailTo, string htmlBody, string subject, string password, Action? onMailTransmitted = null)
         {
             const string smtpHost = "smtp.gmail.com";
             const int smtpPort = 465;
@@ -103,8 +114,8 @@ namespace Project.Infastructure.Service
             using var sslStream = new SslStream(tcpClient.GetStream(), false);
             await sslStream.AuthenticateAsClientAsync(smtpHost, null, SslProtocols.Tls12 | SslProtocols.Tls13, false);
 
-            using var reader = new StreamReader(sslStream, Encoding.ASCII);
-            using var writer = new StreamWriter(sslStream, new UTF8Encoding(false)) { AutoFlush = true, NewLine = "\r\n" };
+            using var reader = new StreamReader(sslStream, Encoding.ASCII, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+            using var writer = new StreamWriter(sslStream, new UTF8Encoding(false), bufferSize: 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\r\n" };
 
             static async Task<string> ReadSmtpResponseAsync(StreamReader r)
             {
@@ -197,10 +208,21 @@ namespace Project.Infastructure.Service
             mime.AppendLine(".");
 
             await writer.WriteAsync(mime.ToString());
+            await writer.FlushAsync();
+            onMailTransmitted?.Invoke();
+
             string sendResp = await ReadSmtpResponseAsync(reader);
             EnsureCode(sendResp, "250", "Message Send");
 
-            await writer.WriteLineAsync("QUIT");
+            try
+            {
+                await writer.WriteLineAsync("QUIT");
+                await writer.FlushAsync();
+            }
+            catch
+            {
+                // Ignore socket close errors on QUIT after 250 OK
+            }
         }
     }
 }

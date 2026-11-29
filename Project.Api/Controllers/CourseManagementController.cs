@@ -734,15 +734,15 @@ namespace Project.Api.Controllers
                                 <tr>
                                     <td width=""33%"" align=""center"" style=""border-right:1px solid #bbf7d0;"">
                                         <div style=""font-size:11.5px; color:#64748b; text-transform:uppercase; font-weight:700;"">Total Course Fee</div>
-                                        <div style=""font-size:18px; font-weight:800; color:#0f172a; margin-top:4px;"">₹{totalCourseFee:N2}</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#0f172a; margin-top:4px;"">{totalCourseFee:N2}</div>
                                     </td>
                                     <td width=""33%"" align=""center"" style=""border-right:1px solid #bbf7d0;"">
                                         <div style=""font-size:11.5px; color:#15803d; text-transform:uppercase; font-weight:700;"">Amount Paid</div>
-                                        <div style=""font-size:18px; font-weight:800; color:#16a34a; margin-top:4px;"">₹{paid:N2}</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#16a34a; margin-top:4px;"">{paid:N2}</div>
                                     </td>
                                     <td width=""34%"" align=""center"">
                                         <div style=""font-size:11.5px; color:#b91c1c; text-transform:uppercase; font-weight:700;"">Balance Payable</div>
-                                        <div style=""font-size:18px; font-weight:800; color:#dc2626; margin-top:4px;"">₹{due:N2}</div>
+                                        <div style=""font-size:18px; font-weight:800; color:#dc2626; margin-top:4px;"">{due:N2}</div>
                                     </td>
                                 </tr>
                             </table>
