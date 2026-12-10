@@ -405,6 +405,11 @@ namespace Project.Api.Controllers
             var enrollStatus = !string.IsNullOrWhiteSpace(dto.Status)
                 ? dto.Status
                 : (paymentAmt > 0 ? "CONFIRMED" : "REGISTERED");
+            if (IsSpecialConsideration(enrollStatus))
+            {
+                enrollStatus = "SPECIAL_CONSIDERATION";
+                paymentAmt = 0m;
+            }
 
             var enrollmentObj = new
             {
@@ -524,6 +529,10 @@ namespace Project.Api.Controllers
                         }
 
                         string subject = $"[Climbers' Circle] Registration Confirmed ({regNumber}) - {courseName} {courseYear}";
+                        if (IsSpecialConsideration(enrollStatus))
+                        {
+                            totalCourseFee = 0m;
+                        }
                         string htmlTemplate = BuildEnrollmentConfirmationEmailTemplate(
                             dto,
                             regNumber,
@@ -546,6 +555,14 @@ namespace Project.Api.Controllers
             }
 
             return spResult;
+        }
+
+        private static bool IsSpecialConsideration(string? status)
+        {
+            if (string.IsNullOrWhiteSpace(status)) return false;
+            var s = status.Trim();
+            return s.Equals("SPECIAL_CONSIDERATION", StringComparison.OrdinalIgnoreCase) ||
+                   s.Equals("SPECIAL CONSIDERATION", StringComparison.OrdinalIgnoreCase);
         }
 
         private static string GetOrdinalDaySuffix(int day)
@@ -598,8 +615,14 @@ namespace Project.Api.Controllers
                 ? $"Congratulations! Your registration as an <strong>Official ({courseYear})</strong> at <strong>Climbers' Circle</strong> has been confirmed. Please find your official enrollment &amp; payment receipt below."
                 : $"Congratulations! Your application for the <strong>{WebUtility.HtmlEncode(displayCourseName)} ({courseYear})</strong> training course at <strong>Climbers' Circle</strong> has been successfully received and enrolled. Please find your official enrollment &amp; payment receipt below.";
 
-            decimal due = Math.Max(0m, totalCourseFee - paid);
-            string statusColor = enrollStatus.Equals("CONFIRMED", StringComparison.OrdinalIgnoreCase) ? "#16a34a" : "#d97706";
+            bool isSpecial = IsSpecialConsideration(enrollStatus);
+            bool isCancelled = string.Equals(enrollStatus?.Trim(), "CANCELLED", StringComparison.OrdinalIgnoreCase);
+            if (isSpecial) totalCourseFee = 0m;
+            decimal due = (isSpecial || isCancelled) ? 0m : Math.Max(0m, totalCourseFee - paid);
+            string displayEnrollStatus = isSpecial ? "SPECIAL CONSIDERATION (FREE)" : enrollStatus;
+            string statusColor = isSpecial
+                ? "#7c3aed"
+                : (enrollStatus.Equals("CONFIRMED", StringComparison.OrdinalIgnoreCase) ? "#16a34a" : "#d97706");
             string payDateDisplay = (dto.PaymentDate ?? DateTime.Now).ToString("dd MMM yyyy");
             string paymentMode = !string.IsNullOrWhiteSpace(dto.PaymentMode) ? dto.PaymentMode : "UPI";
             string txnRef = !string.IsNullOrWhiteSpace(dto.TransactionReference) ? dto.TransactionReference : "N/A";
@@ -656,7 +679,7 @@ namespace Project.Api.Controllers
                                     </td>
                                     <td align=""right"">
                                         <span style=""display:inline-block; background-color:{statusColor}; color:#ffffff; font-size:12px; font-weight:700; padding:6px 14px; border-radius:20px; letter-spacing:0.6px; text-transform:uppercase;"">
-                                            {WebUtility.HtmlEncode(enrollStatus)}
+                                            {WebUtility.HtmlEncode(displayEnrollStatus)}
                                         </span>
                                         <div style=""font-size:12px; color:#64748b; margin-top:6px;"">Date: {DateTime.Now:dd MMM yyyy}</div>
                                     </td>
@@ -757,8 +780,8 @@ namespace Project.Api.Controllers
                                     <td><strong>Payment Date:</strong> {payDateDisplay}</td>
                                 </tr>
                             </table>
-                            <div style=""margin-top:8px; font-size:12px; color:#b91c1c; font-weight:600;"">
-                                * NB: In case of cancellation, advance payment will not be refunded.
+                            <div style=""margin-top:8px; font-size:12px; color:{(isSpecial ? "#6d28d9" : "#b91c1c")}; font-weight:600;"">
+                                {(isSpecial ? "* Approved under Special Consideration: Course Fee Waived (Free)." : "* NB: In case of cancellation, advance payment will not be refunded.")}
                             </div>
                         </td>
                     </tr>
@@ -1169,6 +1192,10 @@ namespace Project.Api.Controllers
                     courseName.Contains("OFFICAL", StringComparison.OrdinalIgnoreCase))
                 {
                     courseName = "Official";
+                }
+                if (IsSpecialConsideration(enrollStatus))
+                {
+                    totalCourseFee = 0m;
                 }
 
                 try
@@ -1680,9 +1707,14 @@ namespace Project.Api.Controllers
             {
                 return _responseService.Error("Invalid request model.");
             }
+            long resolvedExpenseId = dto.ExpenseId > 0 ? dto.ExpenseId : (dto.CourseExpenseId ?? 0);
+            if (resolvedExpenseId <= 0)
+            {
+                return _responseService.Error("ExpenseId is required.");
+            }
             var extraParams = new List<SqlParameter>
             {
-                new SqlParameter("@ExpenseId", dto.ExpenseId) { SqlDbType = SqlDbType.BigInt }
+                new SqlParameter("@ExpenseId", resolvedExpenseId) { SqlDbType = SqlDbType.BigInt }
             };
             return await ExecuteSpAsync(25, new { CourseExpense = dto }, extraParams);
         }
@@ -1738,9 +1770,24 @@ namespace Project.Api.Controllers
         {
             var extraParams = new List<SqlParameter>
             {
-                new SqlParameter("@CourseBatchId", expenseId) { SqlDbType = SqlDbType.BigInt }
+                new SqlParameter("@CourseBatchId", DBNull.Value) { SqlDbType = SqlDbType.BigInt }
             };
-            return await ExecuteSpAsync(27, null, extraParams);
+            var result = await ExecuteSpAsync(27, null, extraParams);
+            if (result.Result is ObjectResult obj && obj.Value is ApiResponse apiResp && apiResp.Response != null)
+            {
+                var listToken = JToken.Parse(apiResp.Response.ToString() ?? "[]");
+                if (listToken is JArray arr)
+                {
+                    var matched = arr.FirstOrDefault(x =>
+                        (long?)(x["ExpenseId"] ?? x["CourseExpenseId"]) == expenseId);
+                    if (matched != null)
+                    {
+                        return _responseService.Success(JsonConvert.SerializeObject(matched));
+                    }
+                    return _responseService.NotFound("Expense not found.");
+                }
+            }
+            return result;
         }
 
         #endregion

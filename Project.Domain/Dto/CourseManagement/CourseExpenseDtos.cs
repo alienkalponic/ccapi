@@ -33,8 +33,9 @@ namespace Project.Domain.Dto.CourseManagement
 
     public class UpdateCourseExpenseRequestDto
     {
-        [Required(ErrorMessage = "ExpenseId is required")]
         public long ExpenseId { get; set; }
+
+        public long? CourseExpenseId { get; set; }
 
         [Required(ErrorMessage = "CourseBatchId is required")]
         public long CourseBatchId { get; set; }
