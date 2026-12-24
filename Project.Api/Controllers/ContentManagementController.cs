@@ -259,7 +259,6 @@ namespace Project.Api.Controllers
         [Route("Update-banner", Name = "UpdateBanner")]
         public async Task<ActionResult<ApiResponse>> UpdateBanner([FromForm] UpdateBannerDto dto)
         {
-            _logService.LogCustom("Reached UpdateBanner", "Diagnostic");
             string? newFileUrl = null;
             string? newFileName = null;
             string? newMobileUrl = null;
@@ -1997,6 +1996,8 @@ namespace Project.Api.Controllers
         [ProducesResponseType(StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [Route("Create-achievement", Name = "CreateAchievement")]
+        [RequestSizeLimit(long.MaxValue)]
+        [RequestFormLimits(ValueLengthLimit = int.MaxValue, MultipartBodyLengthLimit = long.MaxValue)]
         public async Task<ActionResult<ApiResponse>> CreateAchievement([FromForm] AchievementDetailsCreateDto dto)
         {
             
@@ -2043,12 +2044,16 @@ namespace Project.Api.Controllers
         [ProducesResponseType(StatusCodes.Status401Unauthorized)]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [Route("Update-achievement", Name = "UpdateAchievement")]
+        [RequestSizeLimit(long.MaxValue)]
+        [RequestFormLimits(ValueLengthLimit = int.MaxValue, MultipartBodyLengthLimit = long.MaxValue)]
         public async Task<ActionResult<ApiResponse>> UpdateAchievement([FromForm] AchievementDetailsUpdateDto dto)
         {
-            _logService.LogCustom("Reached UpdateBanner", "Diagnostic");
-            
             try
             {
+                if (dto == null || dto.AchievementDetailsId <= 0)
+                {
+                    return _responseService.Error("Invalid AchievementDetailsId.");
+                }
 
 
                 var achievementObj = new[]

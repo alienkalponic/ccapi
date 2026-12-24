@@ -1,4 +1,4 @@
-﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -19,25 +19,27 @@ namespace Project.Domain.Utility
 
         public void LogExceptionError(Exception ex)
         {
-            var logDirectory = "EmpoweRxLogs";
-
-            if (!Directory.Exists(logDirectory))
+            _logger.LogError(ex, "Unhandled exception logged via LogService");
+            try
             {
-                Directory.CreateDirectory(logDirectory);
+                var logDirectory = Path.Combine(AppContext.BaseDirectory, "EmpoweRxLogs");
+
+                if (!Directory.Exists(logDirectory))
+                {
+                    Directory.CreateDirectory(logDirectory);
+                }
+
+                var logFile = Path.Combine(logDirectory, "Log-" + DateTime.Now.ToString("dd-MM-yyyy") + ".txt");
+
+                using (var txtWriter = new StreamWriter(logFile, true))
+                {
+                    Log(ex, txtWriter);
+                }
             }
-
-            var logFile = logDirectory + "/" + "Log-" + DateTime.Now.ToString("dd-MM-yyyy") + ".txt";
-
-            if (!File.Exists(logFile))
+            catch (Exception logEx)
             {
-                File.Create(logFile).Dispose();
+                _logger.LogWarning(logEx, "Failed to write exception log file");
             }
-
-            using (var txtWriter = new StreamWriter(logFile, true))
-            {
-                Log(ex, txtWriter);
-            }
-
         }
 
         public void Log(Exception ex, TextWriter txtWriter)
@@ -55,30 +57,32 @@ namespace Project.Domain.Utility
 
         public void LogCustom(string message, string logfile)
         {
-            var logDirectory = "EmpoweRxLogs";
-
-            if (!Directory.Exists(logDirectory))
+            _logger.LogInformation("[{LogFile}] {Message}", logfile, message);
+            try
             {
-                Directory.CreateDirectory(logDirectory);
+                var logDirectory = Path.Combine(AppContext.BaseDirectory, "EmpoweRxLogs");
+
+                if (!Directory.Exists(logDirectory))
+                {
+                    Directory.CreateDirectory(logDirectory);
+                }
+
+                var logFile = Path.Combine(logDirectory, logfile + "-" + DateTime.Now.ToString("MM-dd-yyyy") + ".txt");
+
+                using (var txtWriter = new StreamWriter(logFile, true))
+                {
+                    txtWriter.Write("\r\nLog Entry : ");
+                    txtWriter.WriteLine("{0} {1}", DateTime.Now.ToLongTimeString(),
+                        DateTime.Now.ToLongDateString());
+                    txtWriter.WriteLine("  :");
+                    txtWriter.WriteLine("  :{0}", message);
+                    txtWriter.WriteLine("---------------------------------------------------------------------------------------------");
+                }
             }
-
-            var logFile = logDirectory + "/" + logfile + "-" + DateTime.Now.ToString("MM-dd-yyyy") + ".txt";
-
-            if (!File.Exists(logFile))
+            catch (Exception logEx)
             {
-                File.Create(logFile).Dispose();
+                _logger.LogWarning(logEx, "Failed to write custom log file {LogFile}", logfile);
             }
-
-            using (var txtWriter = new StreamWriter(logFile, true))
-            {
-                txtWriter.Write("\r\nLog Entry : ");
-                txtWriter.WriteLine("{0} {1}", DateTime.Now.ToLongTimeString(),
-                    DateTime.Now.ToLongDateString());
-                txtWriter.WriteLine("  :");
-                txtWriter.WriteLine("  :{0}", message);
-                txtWriter.WriteLine("---------------------------------------------------------------------------------------------");
-            }
-
         }
     }
 }
